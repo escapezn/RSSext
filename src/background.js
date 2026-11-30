@@ -17,6 +17,8 @@ import { decodeEntities, addRef, formatTimeAgo, t } from "./utils.js";
 const DEFAULT_INTERVAL_RANGE = "15-30";
 const DEFAULT_TTL = 30;
 const SCAN_BATCH_SIZE = 5;
+const RETRY_BATCH_SIZE = 1;
+const RETRY_DELAYS_MS = [2000, 5000];
 const SAME_HOST_DELAY_MIN_MS = 600;
 const SAME_HOST_DELAY_MAX_MS = 1400;
 const LEGACY_INTERVAL_MAP = {
@@ -193,10 +195,26 @@ async function runDomainAwareScan(sources, worker, maxConcurrency = SCAN_BATCH_S
 }
 
 /**
+ * Détermine si une erreur de scan est transitoire et mérite une nouvelle tentative.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+function isRetryableScanError(error) {
+  if (!error) return false;
+  const httpMatch = String(error.message || "").match(/^HTTP (\d{3})$/);
+  if (httpMatch) {
+    const status = parseInt(httpMatch[1], 10);
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return true;
+}
+
+/**
  * Récupère et traite une source individuelle, puis planifie son prochain scan aléatoire.
+ * @returns {Promise<{ retryableFailure: boolean }>}
  */
 async function scanSingleSource(source, { ttl, notifyEnabled, existingIds, intervalRange, scanSignal }) {
-  if (scanSignal && scanSignal.aborted) return;
+  if (scanSignal && scanSignal.aborted) return { retryableFailure: false };
 
   const controller = new AbortController();
   let timedOut = false;
@@ -211,6 +229,7 @@ async function scanSingleSource(source, { ttl, notifyEnabled, existingIds, inter
   }
 
   let wasAbortedByUser = false;
+  let retryableFailure = false;
 
   try {
     const response = await fetch(source.xmlUrl, { cache: "no-store", signal: controller.signal });
@@ -219,7 +238,7 @@ async function scanSingleSource(source, { ttl, notifyEnabled, existingIds, inter
     const xmlText = await response.text();
     if (scanSignal && scanSignal.aborted) {
       wasAbortedByUser = true;
-      return;
+      return { retryableFailure: false };
     }
 
     const parsedItems = parseFeed(xmlText, source.xmlUrl, ttl);
@@ -258,11 +277,12 @@ async function scanSingleSource(source, { ttl, notifyEnabled, existingIds, inter
     clearTimeout(timeoutId);
     if (scanSignal && scanSignal.aborted && !timedOut) {
       wasAbortedByUser = true;
-      return;
+      return { retryableFailure: false };
     }
     const normalizedErr = err.name === "AbortError" ? new Error("Timeout (10s)") : err;
     console.warn(`RSSext: Failed to scan ${source.xmlUrl}`, normalizedErr);
     source.error = normalizedErr.message || "Unknown error";
+    retryableFailure = isRetryableScanError(normalizedErr);
   } finally {
     clearTimeout(timeoutId);
     if (scanSignal) {
@@ -273,6 +293,8 @@ async function scanSingleSource(source, { ttl, notifyEnabled, existingIds, inter
       await DB.putSource(source);
     }
   }
+
+  return { retryableFailure };
 }
 
 /**
@@ -318,13 +340,41 @@ async function performScan(options = {}) {
     const existingItems = await DB.getAllItems();
     const existingIds = new Set(existingItems.map((i) => i.id));
 
+    const shouldAutoRetry = mode === "all" || mode === "due";
+    const runScanPass = async (targetSources, maxConcurrency) => {
+      const failedSources = [];
+      await runDomainAwareScan(
+        targetSources,
+        async (source) => {
+          const result = await scanSingleSource(source, {
+            ttl,
+            notifyEnabled,
+            existingIds,
+            intervalRange,
+            scanSignal,
+          });
+          if (shouldAutoRetry && result?.retryableFailure) {
+            failedSources.push(source);
+          }
+        },
+        maxConcurrency,
+        scanSignal
+      );
+      return failedSources;
+    };
+
     // 3. Traitement sérialisé par domaine avec jitter aléatoire
-    await runDomainAwareScan(
-      sources,
-      (source) => scanSingleSource(source, { ttl, notifyEnabled, existingIds, intervalRange, scanSignal }),
-      SCAN_BATCH_SIZE,
-      scanSignal
-    );
+    let pendingRetries = await runScanPass(sources, SCAN_BATCH_SIZE);
+
+    // 4. Nouvelle tentative séquentielle pour les échecs transitoires (modes batch uniquement)
+    if (shouldAutoRetry) {
+      for (const delayMs of RETRY_DELAYS_MS) {
+        if (pendingRetries.length === 0 || scanSignal.aborted || !navigator.onLine) break;
+        await delayWithAbort(delayMs, scanSignal);
+        if (scanSignal.aborted || !navigator.onLine) break;
+        pendingRetries = await runScanPass(pendingRetries, RETRY_BATCH_SIZE);
+      }
+    }
     await updateBadge();
   } catch (err) {
     console.error("RSSext: Scan process failed", err);
