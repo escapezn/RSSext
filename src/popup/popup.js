@@ -390,8 +390,7 @@ async function renderApp() {
         return `
           <div class="source-group">
             <h4 class="collapsible-header source-header${isCollapsed}" data-toggle-id="${sourceId}">
-              <button class="chevron-btn" aria-expanded="${ariaExpanded}">${SVG_CHEVRON}</button>
-              <span><a href="${escapeHtml(data.siteUrl)}" class="source-title-link" data-action="open-site" title="${escapeHtml(t("ui_open_site"))}">${escapeHtml(data.title)}</a> <span class="counter">(${sourceUnreadCount}/${sourceTotalCount})</span> ${errorHtml}</span>
+              <span><button type="button" class="source-title-btn" aria-expanded="${ariaExpanded}">${escapeHtml(data.title)}</button> <a href="${escapeHtml(data.siteUrl)}" class="counter source-site-link" data-action="open-site" title="${escapeHtml(t("ui_open_site"))}">(${sourceUnreadCount}/${sourceTotalCount})</a> ${errorHtml}</span>
               <div class="source-actions">
                 <button class="${refreshClass}" data-action="refresh-source" data-url="${escapeHtml(data.url)}" title="${escapeHtml(refreshTitle)}">
                   ${SVG_REFRESH}${SVG_STOP_SM}
@@ -440,7 +439,7 @@ async function renderApp() {
   // Délégation d'événements pour le buffer
   // Performance : Un seul listener sur le conteneur plutôt que N listeners sur chaque bouton.
   feedList.onclick = async (e) => {
-    // 0. Ouverture du site web de la source (clic sur le titre de la source)
+    // 0. Ouverture du site web de la source (clic sur le compteur de la source)
     const siteLink = e.target.closest("a[data-action='open-site']");
     if (siteLink) {
       e.preventDefault();
@@ -481,15 +480,15 @@ async function renderApp() {
 
     const header = e.target.closest(".collapsible-header");
     if (header) {
-      // Pour les sources, seul le clic sur la flèche (.chevron-btn) replie/déplie
-      if (header.classList.contains("source-header") && !e.target.closest(".chevron-btn")) {
+      // Pour les sources, seul le clic sur le titre (.source-title-btn) replie/déplie
+      if (header.classList.contains("source-header") && !e.target.closest(".source-title-btn")) {
         return;
       }
       header.classList.toggle("collapsed");
       const isCollapsed = header.classList.contains("collapsed");
       
-      const chevron = header.querySelector(".chevron-btn");
-      if (chevron) chevron.setAttribute("aria-expanded", !isCollapsed);
+      const toggleBtn = header.querySelector(".chevron-btn, .source-title-btn");
+      if (toggleBtn) toggleBtn.setAttribute("aria-expanded", !isCollapsed);
 
       const toggleId = header.dataset.toggleId;
       if (toggleId) {
