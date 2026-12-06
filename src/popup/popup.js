@@ -593,15 +593,23 @@ function extractPageFeedSignals() {
   }
 
   const candidates = [];
-  const seen = new Set();
-  const pushCandidate = (rawUrl, title = "") => {
+  const candidateIndex = new Map();
+  const pushCandidate = (rawUrl, title = "", isExplicitFeedLink = false) => {
     try {
       const resolved = new URL(rawUrl, location.href);
       if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return;
       const href = resolved.toString();
-      if (seen.has(href)) return;
-      seen.add(href);
-      candidates.push({ url: href, title: (title || "").trim().replace(/\s+/g, " ") });
+      const existingIdx = candidateIndex.get(href);
+      if (existingIdx !== undefined) {
+        if (isExplicitFeedLink) candidates[existingIdx].isExplicitFeedLink = true;
+        return;
+      }
+      candidateIndex.set(href, candidates.length);
+      candidates.push({
+        url: href,
+        title: (title || "").trim().replace(/\s+/g, " "),
+        isExplicitFeedLink,
+      });
     } catch (e) {}
   };
 
@@ -616,10 +624,11 @@ function extractPageFeedSignals() {
 
     if (/oembed|rsd|opensearch/i.test(type) || /oembed/i.test(title)) return;
 
-    const looksLikeFeedType = /rss|atom|rdf|xml/.test(type);
+    const isExplicitFeedLink = /rss|atom/.test(type);
+    const looksLikeFeedType = isExplicitFeedLink || /rdf|xml/.test(type);
     const looksLikeFeedHref = !type && /(?:rss|feed|atom|\.xml)/i.test(href);
     if (looksLikeFeedType || looksLikeFeedHref) {
-      pushCandidate(href, title);
+      pushCandidate(href, title, isExplicitFeedLink);
     }
   });
 
@@ -653,6 +662,45 @@ function isCommentFeed(feed) {
 }
 
 /**
+ * Calcule un score de pertinence d'un flux par rapport à l'URL de la page courante.
+ */
+function scoreFeedRelevance(feed, pageUrl) {
+  if (!pageUrl || !feed?.url) return 0;
+  try {
+    const page = new URL(pageUrl);
+    const target = new URL(feed.url);
+    const decodedFeedUrl = decodeURIComponent(feed.url).toLowerCase();
+    const feedTitle = (feed.title || "").toLowerCase();
+
+    let score = 0;
+    const searchQuery =
+      page.searchParams.get("s") ||
+      page.searchParams.get("q") ||
+      page.searchParams.get("search") ||
+      page.searchParams.get("keyword") ||
+      "";
+
+    if (searchQuery) {
+      const q = searchQuery.trim().toLowerCase();
+      if (q && decodedFeedUrl.includes(q)) score += 100;
+      if (/\/search\/|[?&](?:s|q|search|keyword)=/i.test(feed.url) || /\bsearch\b|搜索/i.test(feedTitle)) {
+        score += 50;
+      }
+    }
+
+    const pagePath = page.pathname.replace(/\/+$/, "");
+    const feedPath = target.pathname.replace(/\/+$/, "");
+    if (pagePath && pagePath !== "/" && feedPath.startsWith(pagePath)) {
+      score += 40;
+    }
+
+    return score;
+  } catch (e) {
+    return 0;
+  }
+}
+
+/**
  * Ouvre le sélecteur lorsque plusieurs flux valides sont détectés sur la page.
  */
 function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "") {
@@ -679,6 +727,12 @@ function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "") {
     const titleSpan = document.createElement("span");
     titleSpan.className = "feed-picker-title";
     titleSpan.textContent = feed.title || fallbackTitle || feed.url;
+    if (feed.unverified) {
+      const badge = document.createElement("span");
+      badge.className = "feed-picker-badge";
+      badge.textContent = t("feed_unverified_badge");
+      titleSpan.appendChild(badge);
+    }
 
     const urlSpan = document.createElement("span");
     urlSpan.className = "feed-picker-url";
@@ -763,22 +817,21 @@ async function detectAndAddFeed() {
 
     // ÉTAPE 2 : Vérifier les candidats extraits du DOM (<link> et <a>)
     const domTitleMap = new Map();
-    const domUrls = [];
     for (const c of pageSignals.candidates) {
-      domUrls.push(c.url);
       if (c.title) domTitleMap.set(c.url, c.title);
     }
 
     let validFeeds = [];
-    if (domUrls.length > 0) {
+    if (pageSignals.candidates.length > 0) {
       const probeRes = await chrome.runtime.sendMessage({
         action: "probe_feeds",
-        urls: domUrls,
+        items: pageSignals.candidates,
       });
       if (probeRes && Array.isArray(probeRes.feeds)) {
         validFeeds = probeRes.feeds.map((f) => ({
           url: f.url,
           title: f.title || domTitleMap.get(f.url) || "",
+          unverified: Boolean(f.unverified),
         }));
       }
     }
@@ -804,8 +857,14 @@ async function detectAndAddFeed() {
       }
     }
 
-    // Déprioriser les flux de commentaires
-    validFeeds.sort((a, b) => Number(isCommentFeed(a)) - Number(isCommentFeed(b)));
+    // Prioriser : vérifiés > pertinents pour la page > non-commentaires
+    validFeeds.sort((a, b) => {
+      const unverifiedDiff = Number(Boolean(a.unverified)) - Number(Boolean(b.unverified));
+      if (unverifiedDiff !== 0) return unverifiedDiff;
+      const commentDiff = Number(isCommentFeed(a)) - Number(isCommentFeed(b));
+      if (commentDiff !== 0) return commentDiff;
+      return scoreFeedRelevance(b, tab.url) - scoreFeedRelevance(a, tab.url);
+    });
 
     if (validFeeds.length === 1) {
       openEditOverlay({
@@ -889,6 +948,7 @@ async function openEditOverlay(source) {
 
   // On stocke l'URL dans le dataset du dialog pour le submit
   dialog.dataset.currentUrl = source.xmlUrl;
+  delete dialog.dataset.forceSaveUrl;
   dialog.showModal();
 }
 
@@ -918,30 +978,72 @@ async function handleDialogSubmit(e) {
       validSite = parsedSite.protocol === "http:" || parsedSite.protocol === "https:";
     } catch (err) {}
     if (!validSite && siteUrlInput) {
-      siteUrlInput.setCustomValidity("Invalid URL");
+      siteUrlInput.setCustomValidity(t("error_invalid_url"));
       siteUrlInput.reportValidity();
       siteUrlInput.addEventListener("input", () => siteUrlInput.setCustomValidity(""), { once: true });
       return;
     }
   }
 
-  const saveBtn = e.submitter;
-  saveBtn.disabled = true;
-  saveBtn.style.cursor = "wait";
+  const canForceSave = dialog.dataset.forceSaveUrl === newUrl;
+  if (!canForceSave) {
+    const saveBtn = e.submitter;
+    saveBtn.disabled = true;
+    saveBtn.style.cursor = "wait";
 
-  try {
-    const check = await chrome.runtime.sendMessage({ action: "test_url", url: newUrl });
-    if (!check || !check.valid) {
-      if (urlInput) {
-        urlInput.setCustomValidity("Invalid URL");
-        urlInput.reportValidity();
-        urlInput.addEventListener("input", () => urlInput.setCustomValidity(""), { once: true });
+    try {
+      const check = await chrome.runtime.sendMessage({ action: "test_url", url: newUrl });
+      if (!check || !check.valid) {
+        let errorMsg = t("error_invalid_url");
+        let allowForce = false;
+
+        switch (check?.reason) {
+          case "not_feed":
+            errorMsg = t("error_not_feed");
+            break;
+          case "http_error":
+            errorMsg = check.status ? `${t("error_http_status")} (${check.status})` : t("error_http_status");
+            break;
+          case "timeout":
+            errorMsg = t("error_feed_timeout_force");
+            allowForce = true;
+            break;
+          case "network_error":
+            errorMsg = t("error_feed_network_force");
+            allowForce = true;
+            break;
+          default:
+            errorMsg = t("error_invalid_url");
+            break;
+        }
+
+        if (allowForce) {
+          dialog.dataset.forceSaveUrl = newUrl;
+        } else {
+          delete dialog.dataset.forceSaveUrl;
+        }
+
+        if (urlInput) {
+          urlInput.setCustomValidity(errorMsg);
+          urlInput.reportValidity();
+          urlInput.addEventListener(
+            "input",
+            () => {
+              urlInput.setCustomValidity("");
+              delete dialog.dataset.forceSaveUrl;
+            },
+            { once: true }
+          );
+        }
+        return;
       }
-      return;
+      delete dialog.dataset.forceSaveUrl;
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.style.cursor = "";
     }
-  } finally {
-    saveBtn.disabled = false;
-    saveBtn.style.cursor = "";
+  } else {
+    delete dialog.dataset.forceSaveUrl;
   }
 
   let folder = document.getElementById("edit-folder").value;

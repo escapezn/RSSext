@@ -92,5 +92,11 @@
   "time_mth": { "message": "个月", "description": "Time ago suffix: months" },
   "time_d": { "message": "天", "description": "Time ago suffix: days" },
   "time_h": { "message": "小时", "description": "Time ago suffix: hours" },
-  "time_min": { "message": "分钟", "description": "Time ago suffix: minutes" }
+  "time_min": { "message": "分钟", "description": "Time ago suffix: minutes" },
+  "feed_unverified_badge": { "message": "未验证（响应较慢）", "description": "Badge shown when a feed link timed out during probing" },
+  "error_invalid_url": { "message": "URL 格式无效（仅支持 http/https）", "description": "Validation error for malformed URL" },
+  "error_not_feed": { "message": "该地址返回的不是有效的 RSS/Atom 内容（可能是普通网页）", "description": "Validation error when response is not XML feed" },
+  "error_http_status": { "message": "请求失败，服务器返回错误状态码", "description": "Validation error when server returns non-2xx HTTP status" },
+  "error_feed_timeout_force": { "message": "请求超时（5秒），再次点击保存可强制添加", "description": "Validation error on timeout with force-save hint" },
+  "error_feed_network_force": { "message": "网络连接失败，再次点击保存可强制添加", "description": "Validation error on network error with force-save hint" }
 }

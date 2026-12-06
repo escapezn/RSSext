@@ -401,6 +401,19 @@ dialog select {
   font-size: 0.85rem;
   font-weight: 600;
   word-break: break-word;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.feed-picker-badge {
+  font-size: 0.68rem;
+  font-weight: 500;
+  padding: 0.08rem 0.35rem;
+  border-radius: 0.25rem;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
 }
 
 .feed-picker-url {

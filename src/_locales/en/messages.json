@@ -356,5 +356,29 @@
   "time_min": {
     "message": " min",
     "description": "Time ago suffix: minutes"
+  },
+  "feed_unverified_badge": {
+    "message": "Unverified (slow)",
+    "description": "Badge shown when a feed link timed out during probing"
+  },
+  "error_invalid_url": {
+    "message": "Invalid URL format (http/https only)",
+    "description": "Validation error for malformed URL"
+  },
+  "error_not_feed": {
+    "message": "The URL did not return a valid RSS/Atom feed (e.g. HTML page)",
+    "description": "Validation error when response is not XML feed"
+  },
+  "error_http_status": {
+    "message": "Request failed with HTTP status",
+    "description": "Validation error when server returns non-2xx HTTP status"
+  },
+  "error_feed_timeout_force": {
+    "message": "Request timed out (5s). Click Save again to force add",
+    "description": "Validation error on timeout with force-save hint"
+  },
+  "error_feed_network_force": {
+    "message": "Network error. Click Save again to force add",
+    "description": "Validation error on network error with force-save hint"
   }
 }

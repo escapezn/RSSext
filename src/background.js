@@ -452,10 +452,10 @@ async function validateFeedUrl(rawUrl, timeoutMs = 5000) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return { valid: false };
+      return { valid: false, reason: "invalid_url" };
     }
   } catch (e) {
-    return { valid: false };
+    return { valid: false, reason: "invalid_url" };
   }
 
   const controller = new AbortController();
@@ -470,10 +470,10 @@ async function validateFeedUrl(rawUrl, timeoutMs = 5000) {
         Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
       },
     });
-    if (!response.ok) return { valid: false };
+    if (!response.ok) return { valid: false, reason: "http_error", status: response.status };
 
     const headText = await readResponseHead(response);
-    if (!isFeedXml(headText)) return { valid: false };
+    if (!isFeedXml(headText)) return { valid: false, reason: "not_feed" };
 
     return {
       valid: true,
@@ -481,7 +481,10 @@ async function validateFeedUrl(rawUrl, timeoutMs = 5000) {
       title: extractFeedTitle(headText),
     };
   } catch (e) {
-    return { valid: false };
+    return {
+      valid: false,
+      reason: e?.name === "AbortError" ? "timeout" : "network_error",
+    };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -919,26 +922,50 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     // On utilise fetch GET depuis le Service Worker pour éviter CORS et vérifier le contenu XML réel
     validateFeedUrl(request.url)
       .then((res) => sendResponse(res))
-      .catch(() => sendResponse({ valid: false }));
+      .catch(() => sendResponse({ valid: false, reason: "network_error" }));
     return true; // Obligatoire pour garder le canal ouvert (asynchrone)
   }
 
   if (request.action === "probe_feeds") {
-    const urls = Array.isArray(request.urls) ? [...new Set(request.urls)].slice(0, 15) : [];
-    Promise.allSettled(urls.map((u) => validateFeedUrl(u, 4500)))
+    const rawItems = Array.isArray(request.items)
+      ? request.items
+      : Array.isArray(request.urls)
+        ? request.urls.map((u) => ({ url: u }))
+        : [];
+    const uniqueItems = [];
+    const inputSeen = new Set();
+    for (const item of rawItems) {
+      if (!item?.url || inputSeen.has(item.url)) continue;
+      inputSeen.add(item.url);
+      uniqueItems.push(item);
+      if (uniqueItems.length >= 15) break;
+    }
+
+    Promise.allSettled(uniqueItems.map((item) => validateFeedUrl(item.url, 10000)))
       .then((settled) => {
         const seen = new Set();
         const validFeeds = [];
-        for (const item of settled) {
+        const unverifiedFeeds = [];
+        for (let i = 0; i < settled.length; i++) {
+          const item = settled[i];
+          const orig = uniqueItems[i];
           if (item.status === "fulfilled" && item.value.valid) {
             const finalUrl = item.value.url;
             if (!seen.has(finalUrl)) {
               seen.add(finalUrl);
               validFeeds.push({ url: finalUrl, title: item.value.title || "" });
             }
+          } else if (
+            item.status === "fulfilled" &&
+            item.value.reason === "timeout" &&
+            orig.isExplicitFeedLink &&
+            !seen.has(orig.url)
+          ) {
+            seen.add(orig.url);
+            unverifiedFeeds.push({ url: orig.url, title: orig.title || "", unverified: true });
           }
         }
-        sendResponse({ feeds: validFeeds });
+        sendResponse({ feeds: [...validFeeds, ...unverifiedFeeds] });
       })
       .catch(() => sendResponse({ feeds: [] }));
     return true;
