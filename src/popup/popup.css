@@ -416,6 +416,26 @@ dialog select {
   color: var(--text-dim);
 }
 
+.draft-folder-tag {
+  border-style: dashed;
+}
+
+.draft-title-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.draft-subtext {
+  font-size: 0.72rem;
+  font-weight: 400;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
 .feed-picker-url {
   font-size: 0.72rem;
   color: var(--text-dim);

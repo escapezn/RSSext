@@ -22,6 +22,58 @@ const openSettingsBtn = document.getElementById("open-settings");
 const refreshAllBtn = document.getElementById("refresh-all");
 const retryFailedBtn = document.getElementById("retry-failed");
 let activeScanState = { scanning: false, mode: null, xmlUrl: null };
+const DRAFT_STORAGE_KEY = "popup_drafts";
+const draftStorage = chrome.storage.session || chrome.storage.local;
+
+async function getDrafts() {
+  const res = await draftStorage.get([DRAFT_STORAGE_KEY]);
+  return Array.isArray(res[DRAFT_STORAGE_KEY]) ? res[DRAFT_STORAGE_KEY] : [];
+}
+
+async function saveDraft(draft) {
+  if (!draft || !draft.id) return;
+  const drafts = await getDrafts();
+  const idx = drafts.findIndex((d) => d.id === draft.id);
+  if (idx >= 0) {
+    drafts[idx] = { ...drafts[idx], ...draft, updatedAt: Date.now() };
+  } else {
+    drafts.unshift({ ...draft, updatedAt: Date.now() });
+  }
+  await draftStorage.set({ [DRAFT_STORAGE_KEY]: drafts });
+}
+
+async function removeDraft(draftId) {
+  if (!draftId) return;
+  const drafts = await getDrafts();
+  const next = drafts.filter((d) => d.id !== draftId);
+  await draftStorage.set({ [DRAFT_STORAGE_KEY]: next });
+}
+
+function collectEditDraftPayload() {
+  const folderEl = document.getElementById("edit-folder");
+  const folder = folderEl && folderEl.value !== "__NEW__" ? folderEl.value : "";
+  return {
+    id: dialog.dataset.draftId,
+    type: "edit",
+    currentUrl: dialog.dataset.currentUrl || "",
+    xmlUrl: document.getElementById("edit-url")?.value.trim() || "",
+    siteUrl: document.getElementById("edit-site-url")?.value.trim() || "",
+    title: document.getElementById("edit-name")?.value || "",
+    folder,
+    notify: Boolean(document.getElementById("edit-notify")?.checked),
+    filter: {
+      include: document.getElementById("edit-filter-include")?.value || "",
+      exclude: document.getElementById("edit-filter-exclude")?.value || "",
+      matchContent: Boolean(document.getElementById("edit-filter-content")?.checked),
+    },
+  };
+}
+
+async function syncEditDialogDraft() {
+  if (!dialog.open || !dialog.dataset.draftId) return;
+  await saveDraft(collectEditDraftPayload());
+  renderApp();
+}
 
 // SVG
 const SVG_CAT = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="icon icon-group-category">
@@ -117,6 +169,27 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Gestion de la fermeture du dialog
   editForm.addEventListener("submit", handleDialogSubmit);
+  editForm.addEventListener("input", () => syncEditDialogDraft());
+  editForm.addEventListener("change", () => syncEditDialogDraft());
+
+  dialog.addEventListener("close", async () => {
+    if (dialog.returnValue === "cancel" || dialog.returnValue === "") {
+      await removeDraft(dialog.dataset.draftId);
+      renderApp();
+    }
+    delete dialog.dataset.draftId;
+  });
+
+  const pickerDialog = document.getElementById("feed-picker-dialog");
+  if (pickerDialog) {
+    pickerDialog.addEventListener("close", async () => {
+      if (pickerDialog.returnValue === "cancel" || pickerDialog.returnValue === "") {
+        await removeDraft(pickerDialog.dataset.draftId);
+        renderApp();
+      }
+      delete pickerDialog.dataset.draftId;
+    });
+  }
 
   // Gestion de l'ajout de dossier
   const folderSelect = document.getElementById("edit-folder");
@@ -151,6 +224,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       } else {
         folderSelect.value = "";
       }
+      syncEditDialogDraft();
     }
   });
 
@@ -180,8 +254,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Bouton supprimer dans l'overlay
   document.getElementById("delete-source").onclick = async () => {
     if (confirm(t("ui_confirm_delete_full"))) {
-      await DB.deleteSource(dialog.dataset.currentUrl);
-      dialog.close();
+      if (dialog.dataset.currentUrl) {
+        await DB.deleteSource(dialog.dataset.currentUrl);
+      }
+      await removeDraft(dialog.dataset.draftId);
+      dialog.close("deleted");
       renderApp();
     }
   };
@@ -198,6 +275,7 @@ async function renderApp() {
 
   const items = await DB.getItems();
   const sources = await DB.getSources();
+  const drafts = await getDrafts();
   const unreadItems = items.filter(i => !i.read);
 
   const hasErrors = sources.some(s => Boolean(s.error));
@@ -300,8 +378,9 @@ async function renderApp() {
 
   // Condition d'affichage de l'état vide :
   // - Mode Date : Pas d'articles
-  // - Mode Dossier : Pas de sources.
-  const showEmptyState = (viewMode === "date" && items.length === 0) || (viewMode === "folder" && sources.length === 0);
+  // - Mode Dossier : Pas de sources et pas de brouillons non enregistrés.
+  const hasUnsavedInFolderView = viewMode === "folder" && drafts.length > 0;
+  const showEmptyState = (viewMode === "date" && items.length === 0) || (viewMode === "folder" && sources.length === 0 && !hasUnsavedInFolderView);
 
   if (showEmptyState) {
     feedList.innerHTML = "";
@@ -360,8 +439,9 @@ async function renderApp() {
     });
 
     const sortedFolders = Object.keys(structure).sort();
+    const unsavedFolderHtml = buildUnsavedFolderHtml(drafts, collapsedState);
 
-    feedList.innerHTML = sortedFolders.map((folder) => {
+    feedList.innerHTML = unsavedFolderHtml + sortedFolders.map((folder) => {
       const sourcesInFolder = structure[folder];
       // Tri des sources par titre
       const sortedSourceUrls = Object.keys(sourcesInFolder).sort((a, b) => {
@@ -449,7 +529,38 @@ async function renderApp() {
       return;
     }
 
-    // 1. Gestion des actions de Source (Refresh / Edit / Delete)
+    // 1. Gestion des actions de Brouillon (Resume / Delete)
+    const draftActionBtn = e.target.closest("button[data-action='resume-draft'], button[data-action='delete-draft']");
+    if (draftActionBtn) {
+      e.stopPropagation();
+      const draftId = draftActionBtn.dataset.draftId;
+      if (draftActionBtn.dataset.action === "resume-draft") {
+        const drafts = await getDrafts();
+        const draft = drafts.find((d) => d.id === draftId);
+        if (draft) {
+          if (draft.type === "picker") {
+            openFeedPicker(draft.feeds || [], draft.fallbackTitle || "", draft.origin || "", draft.siteUrl || "", draft.id);
+          } else {
+            openEditOverlay({
+              _draftId: draft.id,
+              _currentUrl: draft.currentUrl || "",
+              xmlUrl: draft.xmlUrl || "",
+              siteUrl: draft.siteUrl || "",
+              title: draft.title || "",
+              folder: draft.folder || "",
+              notify: draft.notify !== undefined ? draft.notify : true,
+              filter: draft.filter || {},
+            });
+          }
+        }
+      } else if (draftActionBtn.dataset.action === "delete-draft") {
+        await removeDraft(draftId);
+        renderApp();
+      }
+      return;
+    }
+
+    // 2. Gestion des actions de Source (Refresh / Edit / Delete)
     const actionBtn = e.target.closest("button[data-action='refresh-source'], button[data-action='edit-source'], button[data-action='delete-source']");
     if (actionBtn) {
       // Subtilité : e.stopPropagation() est crucial ici.
@@ -530,6 +641,54 @@ async function renderApp() {
       syncUnreadCountersAndBadge(row);
     }
   };
+}
+
+function buildUnsavedFolderHtml(drafts, collapsedState) {
+  if (!drafts || drafts.length === 0) return "";
+  const folderId = "folder:__UNSAVED__";
+  const isCollapsed = collapsedState[folderId] ? " collapsed" : "";
+  const ariaExpanded = collapsedState[folderId] ? "false" : "true";
+
+  const draftsHtml = drafts.map((draft) => {
+    const isPicker = draft.type === "picker";
+    const titleText = isPicker
+      ? (draft.fallbackTitle || draft.origin || t("ui_select_feed"))
+      : (draft.title || draft.xmlUrl || t("source_new_title"));
+    const subText = isPicker
+      ? `${t("draft_picker_hint")} (${(draft.feeds || []).length})`
+      : (draft.xmlUrl || draft.siteUrl || "");
+
+    return `
+      <div class="source-group draft-group">
+        <h4 class="source-header draft-header">
+          <button type="button" class="source-title-btn draft-title-btn" data-action="resume-draft" data-draft-id="${escapeHtml(draft.id)}">
+            <span>${escapeHtml(titleText)}</span>
+            ${subText ? `<span class="draft-subtext">${escapeHtml(subText)}</span>` : ""}
+          </button>
+          <div class="source-actions">
+            <button class="icon-btn" data-action="resume-draft" data-draft-id="${escapeHtml(draft.id)}" title="${escapeHtml(t("ui_edit"))}">
+              ${SVG_EDIT}
+            </button>
+            <button class="icon-btn" data-action="delete-draft" data-draft-id="${escapeHtml(draft.id)}" title="${escapeHtml(t("ui_delete"))}">
+              ${SVG_TRASH}
+            </button>
+          </div>
+        </h4>
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="folder-group draft-folder-group">
+      <h3 class="collapsible-header folder-header${isCollapsed}" data-toggle-id="${folderId}">
+        <button class="chevron-btn" aria-expanded="${ariaExpanded}">${SVG_CHEVRON}</button>
+        <span class="folder-tag draft-folder-tag">${escapeHtml(t("folder_unsaved"))} <span class="counter">(${drafts.length})</span></span>
+      </h3>
+      <div class="group-content">
+        ${draftsHtml}
+      </div>
+    </div>
+  `;
 }
 
 /**
@@ -703,12 +862,25 @@ function scoreFeedRelevance(feed, pageUrl) {
 /**
  * Ouvre le sélecteur lorsque plusieurs flux valides sont détectés sur la page.
  */
-function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "") {
+async function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "", existingDraftId = "") {
   const pickerDialog = document.getElementById("feed-picker-dialog");
   const listEl = document.getElementById("feed-picker-list");
   const manualBtn = document.getElementById("feed-picker-manual");
+  const draftId = existingDraftId || `picker:${siteUrl || origin || Date.now()}`;
+
+  await saveDraft({
+    id: draftId,
+    type: "picker",
+    feeds,
+    fallbackTitle,
+    origin,
+    siteUrl,
+  });
+  renderApp();
+
   if (!pickerDialog || !listEl) {
     openEditOverlay({
+      _draftId: draftId,
       xmlUrl: feeds[0].url,
       siteUrl,
       title: feeds[0].title || fallbackTitle,
@@ -718,6 +890,7 @@ function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "") {
     return;
   }
 
+  pickerDialog.dataset.draftId = draftId;
   listEl.innerHTML = "";
   feeds.forEach((feed) => {
     const btn = document.createElement("button");
@@ -741,8 +914,9 @@ function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "") {
     btn.appendChild(titleSpan);
     btn.appendChild(urlSpan);
     btn.addEventListener("click", () => {
-      pickerDialog.close();
+      pickerDialog.close("picked");
       openEditOverlay({
+        _draftId: draftId,
         xmlUrl: feed.url,
         siteUrl,
         title: feed.title || fallbackTitle || t("source_new_title"),
@@ -755,8 +929,9 @@ function openFeedPicker(feeds, fallbackTitle, origin, siteUrl = "") {
 
   if (manualBtn) {
     manualBtn.onclick = () => {
-      pickerDialog.close();
+      pickerDialog.close("picked");
       openEditOverlay({
+        _draftId: draftId,
         xmlUrl: origin || "",
         siteUrl,
         title: fallbackTitle || t("source_new_title"),
@@ -935,9 +1110,18 @@ async function openEditOverlay(source) {
     select.appendChild(opt);
   });
 
+  const draftId = source._draftId || `edit:${source.xmlUrl || source.siteUrl || Date.now()}`;
+  const currentUrl = source._currentUrl !== undefined ? source._currentUrl : source.xmlUrl;
+
   const optNew = document.createElement("option");
   optNew.value = "__NEW__";
   optNew.textContent = `[ ${t("ui_add_folder_option")} ]`;
+  if (source.folder && !folders.has(source.folder)) {
+    const optCustom = document.createElement("option");
+    optCustom.value = source.folder;
+    optCustom.textContent = source.folder;
+    select.appendChild(optCustom);
+  }
   select.appendChild(optNew);
 
   select.value = source.folder || "";
@@ -946,10 +1130,12 @@ async function openEditOverlay(source) {
   document.getElementById("edit-filter-exclude").value = source.filter?.exclude || "";
   document.getElementById("edit-filter-content").checked = Boolean(source.filter?.matchContent);
 
-  // On stocke l'URL dans le dataset du dialog pour le submit
-  dialog.dataset.currentUrl = source.xmlUrl;
+  // On stocke l'URL et l'identifiant du brouillon dans le dataset du dialog pour le submit
+  dialog.dataset.currentUrl = currentUrl;
+  dialog.dataset.draftId = draftId;
   delete dialog.dataset.forceSaveUrl;
   dialog.showModal();
+  await syncEditDialogDraft();
 }
 
 /**
@@ -1112,7 +1298,8 @@ async function handleDialogSubmit(e) {
     chrome.runtime.sendMessage({ action: "scan_now" });
   }
 
-  dialog.close();
+  await removeDraft(dialog.dataset.draftId);
+  dialog.close("saved");
   renderApp();
 }
 

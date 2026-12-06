@@ -380,5 +380,13 @@
   "error_feed_network_force": {
     "message": "Network error. Click Save again to force add",
     "description": "Validation error on network error with force-save hint"
+  },
+  "folder_unsaved": {
+    "message": "Unsaved",
+    "description": "Folder name for unsaved feed drafts"
+  },
+  "draft_picker_hint": {
+    "message": "Click to continue selecting feed",
+    "description": "Hint shown for an unsaved feed picker draft"
   }
 }

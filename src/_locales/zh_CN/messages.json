@@ -98,5 +98,7 @@
   "error_not_feed": { "message": "该地址返回的不是有效的 RSS/Atom 内容（可能是普通网页）", "description": "Validation error when response is not XML feed" },
   "error_http_status": { "message": "请求失败，服务器返回错误状态码", "description": "Validation error when server returns non-2xx HTTP status" },
   "error_feed_timeout_force": { "message": "请求超时（5秒），再次点击保存可强制添加", "description": "Validation error on timeout with force-save hint" },
-  "error_feed_network_force": { "message": "网络连接失败，再次点击保存可强制添加", "description": "Validation error on network error with force-save hint" }
+  "error_feed_network_force": { "message": "网络连接失败，再次点击保存可强制添加", "description": "Validation error on network error with force-save hint" },
+  "folder_unsaved": { "message": "未保存", "description": "Folder name for unsaved feed drafts" },
+  "draft_picker_hint": { "message": "点击继续选择订阅源", "description": "Hint shown for an unsaved feed picker draft" }
 }
