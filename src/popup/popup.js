@@ -966,9 +966,16 @@ async function handleDialogSubmit(e) {
     return;
   }
 
+  const nameInput = document.getElementById("edit-name");
   const urlInput = document.getElementById("edit-url");
-  const newUrl = urlInput ? urlInput.value.trim() : oldUrl;
   const siteUrlInput = document.getElementById("edit-site-url");
+
+  if (urlInput) urlInput.setCustomValidity("");
+  if (siteUrlInput) siteUrlInput.setCustomValidity("");
+  if (nameInput && !nameInput.reportValidity()) return;
+  if (urlInput && !urlInput.reportValidity()) return;
+
+  const newUrl = urlInput ? urlInput.value.trim() : oldUrl;
   const rawSiteUrl = siteUrlInput ? siteUrlInput.value.trim() : "";
 
   if (rawSiteUrl) {
