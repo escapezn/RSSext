@@ -90,34 +90,11 @@ chrome.runtime.onStartup.addListener(() => {
  * ÉCOUTEUR D'ALARME
  * Réveille le worker pour lancer le processus de scan.
  */
-chrome.alarms.onAlarm.addListener(async (alarm) => {
+chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "rss-scan-alarm") {
     performScan({ mode: "due" });
-  } else if (alarm.name.startsWith("retry:")) {
-    // Gestion du retry notification (après 15 min)
-    const itemId = alarm.name.split(":")[1];
-
-    // Vérification des préférences globales au moment du retry
-    const config = await chrome.storage.local.get(["notify"]);
-    if (config.notify === false) return;
-
-    const items = await DB.getItems();
-    const item = items.find((i) => i.id === itemId);
-    // On ne relance que si l'item existe encore et n'est pas caché
-    if (item) {
-      // On doit retrouver la source pour l'affichage
-      const sources = await DB.getSources();
-      const source = sources.find((s) => s.xmlUrl === item.xmlUrl);
-      if (source) {
-        // Vérification que la source est toujours notifiable
-        if (source.notify) {
-          NotificationSystem.enqueue(item, source, 2); // Tentative 2
-        }
-      }
-    }
   }
-  }
-);
+});
 
 /**
  * Extrait le nom d'hôte d'une URL pour la sérialisation par domaine.
@@ -259,7 +236,7 @@ async function scanSingleSource(source, { ttl, notifyEnabled, existingIds, inter
       await DB.addItems(newItems);
       if (source.notify && notifyEnabled) {
         newItems.forEach((item) => {
-          NotificationSystem.enqueue(item, source, 1);
+          NotificationSystem.enqueue(item, source);
         });
       }
     }
@@ -743,12 +720,11 @@ function parseFeed(xmlString, xmlUrl, ttl = 30) {
 
 /**
  * SYSTÈME DE NOTIFICATIONS AVANCÉ
- * Gère la queue, le throttling, les interactions et le retry.
+ * Gère la queue, le throttling et les interactions.
  */
 const NotificationSystem = {
   queue: [],
   isProcessing: false,
-  handledIds: new Set(), // IDs traités par l'utilisateur (clic/close) pour éviter le retry
 
   /**
    * Vide la file d'attente.
@@ -760,14 +736,12 @@ const NotificationSystem = {
   /**
    * Ajoute une notification à la file d'attente.
    */
-  enqueue(item, source, attempt = 1) {
-    // Vérifie si l'article (pour la même tentative) est déjà dans la file
-    const alreadyQueued = this.queue.some(
-      q => q.item.id === item.id && q.attempt === attempt
-    );
+  enqueue(item, source) {
+    // Vérifie si l'article est déjà dans la file
+    const alreadyQueued = this.queue.some((q) => q.item.id === item.id);
 
     if (!alreadyQueued) {
-      this.queue.push({ item, source, attempt });
+      this.queue.push({ item, source });
       this.processQueue();
     }
   },
@@ -779,12 +753,12 @@ const NotificationSystem = {
     if (this.isProcessing || this.queue.length === 0) return;
 
     this.isProcessing = true;
-    const { item, source, attempt } = this.queue.shift();
+    const { item, source } = this.queue.shift();
 
     DB.getItems().then((items) => {
       const dbItem = items.find((i) => i.id === item.id);
       if (dbItem) {
-        this.show(item, source, attempt);
+        this.show(item, source);
       }
     }).finally(() => {
       // 2. Définition et bascule du délai
@@ -802,15 +776,15 @@ const NotificationSystem = {
   /**
    * Affiche la notification native.
    */
-  show(item, source, attempt) {
+  show(item, source) {
     // Calcul de l'âge pour le contexte
     const age = formatTimeAgo(item.timestamp);
     const category = source.folder || t("folder_general");
 
     // ID unique pour la notif, mais on garde l'ID de l'item pour la logique
-    // Format: "item_id:attempt:timestamp"
+    // Format: "item_id:timestamp"
     // Le timestamp garantit une nouvelle notif visuelle à chaque fois (pas d'update)
-    const notifId = `${item.id}:${attempt}:${Date.now()}`;
+    const notifId = `${item.id}:${Date.now()}`;
 
     chrome.notifications.create(notifId, {
       type: "basic",
@@ -826,10 +800,10 @@ const NotificationSystem = {
       requireInteraction: true, // On force l'affichage jusqu'au clear()
     });
 
-    // Auto-clear après 30 secondes -> Déclenche onClosed
+    // Auto-clear après 10 secondes
     setTimeout(() => {
       chrome.notifications.clear(notifId);
-    }, 30000);
+    }, 10000);
   },
 };
 
@@ -839,7 +813,6 @@ const NotificationSystem = {
  */
 chrome.notifications.onClicked.addListener(async (notifId) => {
   const [itemId] = notifId.split(":");
-  NotificationSystem.handledIds.add(notifId); // Marqué comme traité
 
   const items = await DB.getAllItems();
   const item = items.find((i) => i.id === itemId);
@@ -858,7 +831,6 @@ chrome.notifications.onClicked.addListener(async (notifId) => {
  */
 chrome.notifications.onButtonClicked.addListener(async (notifId, btnIdx) => {
   const [itemId] = notifId.split(":");
-  NotificationSystem.handledIds.add(notifId); // Marqué comme traité
   chrome.notifications.clear(notifId);
 
   await DB.setItemRead(itemId, true);
@@ -878,30 +850,14 @@ chrome.notifications.onButtonClicked.addListener(async (notifId, btnIdx) => {
  * GESTION DE LA FERMETURE (Croix ou Timeout)
  */
 chrome.notifications.onClosed.addListener((notifId, byUser) => {
-  const [itemId, attemptStr] = notifId.split(":");
-  const attempt = parseInt(attemptStr, 10);
+  if (!byUser) return;
 
+  const [itemId] = notifId.split(":");
   // Si fermé par l'utilisateur (la croix), on marque comme lu sans retirer de la liste
-  if (byUser) {
-    DB.setItemRead(itemId, true).then(() => {
-      updateBadge();
-      chrome.runtime.sendMessage({ action: "set_item_read_ui", itemId: itemId, read: true }).catch(() => {});
-    });
-    return;
-  }
-
-  // Si fermé par le système (Timeout) ET non traité (pas cliqué avant)
-  if (!byUser && !NotificationSystem.handledIds.has(notifId)) {
-    // Si c'était la première tentative, on programme le retry dans 15 min
-    if (attempt === 1) {
-      // console.log(`RSSext: Item ${itemId} ignored. Retrying in 15min.`);
-      chrome.alarms.create(`retry:${itemId}`, { delayInMinutes: 15 });
-    }
-    // Si attempt === 2, on abandonne (supprimé de la queue visuelle, mais reste dans la DB non-caché)
-  }
-
-  // Nettoyage mémoire
-  NotificationSystem.handledIds.delete(notifId);
+  DB.setItemRead(itemId, true).then(() => {
+    updateBadge();
+    chrome.runtime.sendMessage({ action: "set_item_read_ui", itemId: itemId, read: true }).catch(() => {});
+  });
 });
 
 /**
